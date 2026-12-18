@@ -2,7 +2,7 @@
 
 A decentralized, peer-to-peer file store written in Go. Every node is both client and server: a file stored on one node is written to its local disk, encrypted with AES-256 (CTR mode) and streamed to every connected peer. If the node loses its local copy, it fetches the encrypted replica back from the network and decrypts it.
 
-This is a fork of [anthdm/distributedfilesystemgo](https://github.com/anthdm/distributedfilesystemgo) (Anthony GG's "foreverstore"), which I used as a reference design and then extended. See **What I changed** below.
+Based on [anthdm/distributedfilesystemgo](https://github.com/anthdm/distributedfilesystemgo) (Anthony GG's "foreverstore"), which I used as a reference design and then extended. See **What I changed** below.
 
 ## Architecture
 
