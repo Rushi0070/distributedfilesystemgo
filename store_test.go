@@ -44,6 +44,7 @@ func TestStore(t *testing.T) {
 		}
 
 		b, _ := ioutil.ReadAll(r)
+		r.Close()
 		if string(b) != string(data) {
 			t.Errorf("want %s have %s", data, b)
 		}

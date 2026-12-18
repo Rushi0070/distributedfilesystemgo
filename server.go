@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/anthdm/foreverstore/p2p"
+	"github.com/Rushi0070/distributedfilesystemgo/p2p"
 )
 
 type FileServerOpts struct {
@@ -25,7 +25,9 @@ type FileServerOpts struct {
 type FileServer struct {
 	FileServerOpts
 
-	peerLock sync.Mutex
+	// peerLock guards peers. OnPeer writes the map from transport goroutines
+	// while Store/Get/handlers read it, so every access goes through the lock.
+	peerLock sync.RWMutex
 	peers    map[string]p2p.Peer
 
 	store  *Store
@@ -50,14 +52,38 @@ func NewFileServer(opts FileServerOpts) *FileServer {
 	}
 }
 
+// peerList returns a snapshot of the connected peers taken under the read
+// lock, so callers can iterate (and do slow network I/O) without holding the
+// lock and without racing with OnPeer.
+func (s *FileServer) peerList() []p2p.Peer {
+	s.peerLock.RLock()
+	defer s.peerLock.RUnlock()
+
+	peers := make([]p2p.Peer, 0, len(s.peers))
+	for _, p := range s.peers {
+		peers = append(peers, p)
+	}
+	return peers
+}
+
+func (s *FileServer) getPeer(addr string) (p2p.Peer, bool) {
+	s.peerLock.RLock()
+	defer s.peerLock.RUnlock()
+
+	p, ok := s.peers[addr]
+	return p, ok
+}
+
 func (s *FileServer) broadcast(msg *Message) error {
 	buf := new(bytes.Buffer)
 	if err := gob.NewEncoder(buf).Encode(msg); err != nil {
 		return err
 	}
 
-	for _, peer := range s.peers {
-		peer.Send([]byte{p2p.IncomingMessage})
+	for _, peer := range s.peerList() {
+		if err := peer.Send([]byte{p2p.IncomingMessage}); err != nil {
+			return err
+		}
 		if err := peer.Send(buf.Bytes()); err != nil {
 			return err
 		}
@@ -81,7 +107,9 @@ type MessageGetFile struct {
 	Key string
 }
 
-func (s *FileServer) Get(key string) (io.Reader, error) {
+// Get returns the file for key, fetching it from the network if the local copy
+// is missing. The caller must Close the returned reader.
+func (s *FileServer) Get(key string) (io.ReadCloser, error) {
 	if s.store.Has(s.ID, key) {
 		fmt.Printf("[%s] serving file (%s) from local disk\n", s.Transport.Addr(), key)
 		_, r, err := s.store.Read(s.ID, key)
@@ -103,7 +131,7 @@ func (s *FileServer) Get(key string) (io.Reader, error) {
 
 	time.Sleep(time.Millisecond * 500)
 
-	for _, peer := range s.peers {
+	for _, peer := range s.peerList() {
 		// First read the file size so we can limit the amount of bytes that we read
 		// from the connection, so it will not keep hanging.
 		var fileSize int64
@@ -123,17 +151,23 @@ func (s *FileServer) Get(key string) (io.Reader, error) {
 	return r, err
 }
 
+// Store writes the file to local disk and replicates it, encrypted, to every
+// connected peer.
+//
+// The file is never held in memory. It is streamed to disk through io.Copy's
+// 32 KB buffer, then re-opened and streamed through copyEncrypt's 32 KB buffer
+// to all peers at once. Memory use is therefore constant, whether the file is
+// 1 KB or 10 GB. (The original version tee'd the whole input into a
+// bytes.Buffer so it could be re-sent after the disk write, which made memory
+// grow linearly with file size.)
 func (s *FileServer) Store(key string, r io.Reader) error {
-	var (
-		fileBuffer = new(bytes.Buffer)
-		tee        = io.TeeReader(r, fileBuffer)
-	)
-
-	size, err := s.store.Write(s.ID, key, tee)
+	// 1. Stream the input to local disk.
+	size, err := s.store.Write(s.ID, key, r)
 	if err != nil {
 		return err
 	}
 
+	// 2. Announce the file to peers. +16 for the IV that copyEncrypt prepends.
 	msg := Message{
 		Payload: MessageStoreFile{
 			ID:   s.ID,
@@ -141,25 +175,35 @@ func (s *FileServer) Store(key string, r io.Reader) error {
 			Size: size + 16,
 		},
 	}
-
 	if err := s.broadcast(&msg); err != nil {
 		return err
 	}
 
 	time.Sleep(time.Millisecond * 5)
 
-	peers := []io.Writer{}
-	for _, peer := range s.peers {
-		peers = append(peers, peer)
+	// 3. Re-open the copy we just wrote and stream it, encrypted, to all peers.
+	_, f, err := s.store.Read(s.ID, key)
+	if err != nil {
+		return err
 	}
-	mw := io.MultiWriter(peers...)
-	mw.Write([]byte{p2p.IncomingStream})
-	n, err := copyEncrypt(s.EncKey, fileBuffer, mw)
+	defer f.Close()
+
+	peers := s.peerList()
+	writers := make([]io.Writer, len(peers))
+	for i, p := range peers {
+		writers[i] = p
+	}
+	mw := io.MultiWriter(writers...)
+	if _, err := mw.Write([]byte{p2p.IncomingStream}); err != nil {
+		return err
+	}
+	n, err := copyEncrypt(s.EncKey, f, mw)
 	if err != nil {
 		return err
 	}
 
-	fmt.Printf("[%s] received and written (%d) bytes to disk\n", s.Transport.Addr(), n)
+	fmt.Printf("[%s] stored (%d) bytes locally and replicated (%d) encrypted bytes to %d peer(s)\n",
+		s.Transport.Addr(), size, n, len(peers))
 
 	return nil
 }
@@ -225,12 +269,9 @@ func (s *FileServer) handleMessageGetFile(from string, msg MessageGetFile) error
 		return err
 	}
 
-	if rc, ok := r.(io.ReadCloser); ok {
-		fmt.Println("closing readCloser")
-		defer rc.Close()
-	}
+	defer r.Close()
 
-	peer, ok := s.peers[from]
+	peer, ok := s.getPeer(from)
 	if !ok {
 		return fmt.Errorf("peer %s not in map", from)
 	}
@@ -250,7 +291,7 @@ func (s *FileServer) handleMessageGetFile(from string, msg MessageGetFile) error
 }
 
 func (s *FileServer) handleMessageStoreFile(from string, msg MessageStoreFile) error {
-	peer, ok := s.peers[from]
+	peer, ok := s.getPeer(from)
 	if !ok {
 		return fmt.Errorf("peer (%s) could not be found in the peer list", from)
 	}

@@ -114,6 +114,7 @@ func (s *Store) WriteDecrypt(encKey []byte, id string, key string, r io.Reader) 
 	if err != nil {
 		return 0, err
 	}
+	defer f.Close()
 	n, err := copyDecrypt(encKey, r, f)
 	return int64(n), err
 }
@@ -135,10 +136,12 @@ func (s *Store) writeStream(id string, key string, r io.Reader) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer f.Close()
 	return io.Copy(f, r)
 }
 
-func (s *Store) Read(id string, key string) (int64, io.Reader, error) {
+// Read opens the stored file for streaming. The caller must Close it.
+func (s *Store) Read(id string, key string) (int64, io.ReadCloser, error) {
 	return s.readStream(id, key)
 }
 
@@ -153,6 +156,7 @@ func (s *Store) readStream(id string, key string) (int64, io.ReadCloser, error) 
 
 	fi, err := file.Stat()
 	if err != nil {
+		file.Close()
 		return 0, nil, err
 	}
 
